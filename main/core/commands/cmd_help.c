@@ -357,6 +357,10 @@ void handle_help(int argc, char **argv) {
         glog("help\n");
         glog("    Description: Display this help message.\n");
         glog("    Usage: help [category]\n\n");
+        glog("radiotest\n");
+        glog("    Description: Self-test add-on module wiring (CC1101, nRF24, GPS, NFC, SD).\n");
+        glog("    Usage: radiotest [cc1101|nrf24|gps|nfc|sd|aht20|all]\n");
+        glog("    Prints one 'RADIOTEST <test> <PASS|FAIL|SKIP> <detail>' line per test, with the GPIOs used.\n\n");
 #if CONFIG_ENABLE_GHOSTSCRIPT
         glog("script\n");
         glog("    Description: List, launch, monitor, or stop GhostScripts from the SD card.\n");

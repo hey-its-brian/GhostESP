@@ -23,6 +23,8 @@
 #include "managers/sd_card_manager.h"
 #include "rom/ets_sys.h"
 #include "soc/soc_caps.h"
+#include "managers/rf_pins.h"
+#include <stdatomic.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -162,7 +164,86 @@ static volatile bool s_stream_to_peer = false;
 static volatile bool s_waterfall_stream_requested = false;
 
 static spi_device_handle_t s_spi_dev = NULL;
+/* Only a default: the start path resolves the host from Kconfig before use.
+ * SoCs with one general-purpose SPI host (ESP32-C5, C3, C6) have no SPI3. */
+#if SOC_SPI_PERIPH_NUM > 2
 static spi_host_device_t s_spi_host = SPI3_HOST;
+#else
+static spi_host_device_t s_spi_host = SPI2_HOST;
+#endif
+/* Pins in use, read from rf_pins at every hardware start (the NM RF hat
+ * setting can move them between starts) and kept until the matching stop, so
+ * the GDO0 ISR and the release path see the lines that were actually claimed. */
+static int s_pin_csn = -1;
+static int s_pin_gdo0 = -1;
+static int s_pin_gdo2 = -1;
+static bool s_pins_shared = false;
+
+/* Holder of the NM RF hat's two shared lines, defined in main.c (0 = free).
+ * In hat mode a radio claims it before touching the pins, so two drivers
+ * cannot fight over the same lines. */
+extern atomic_int g_rf_shared_owner;
+#define RF_SHARED_OWNER_NRF24 1
+#define RF_SHARED_OWNER_SUBGHZ 2
+static bool s_owns_shared_lines = false;
+static void subghz_set_last_error(const char *msg);
+
+/* Reads the pins for this start and, in hat mode, claims the shared lines.
+ * On failure the last error is set and no pin is remembered, so a later
+ * stop leaves lines that are not ours alone. */
+static bool subghz_latch_pins(void) {
+    s_pin_csn = rf_pins_subghz_csn();
+    s_pin_gdo0 = rf_pins_subghz_gdo0();
+    s_pin_gdo2 = rf_pins_subghz_gdo2();
+    s_pins_shared = rf_pins_hat_active();
+    bool ok = s_pin_csn >= 0 && s_pin_gdo0 >= 0;
+    if (!ok) {
+        subghz_set_last_error("pins not configured");
+    } else if (s_pins_shared) {
+        int holder = 0;
+        if (atomic_compare_exchange_strong(&g_rf_shared_owner, &holder, RF_SHARED_OWNER_SUBGHZ)) {
+            s_owns_shared_lines = true;
+        } else {
+            ESP_LOGE(TAG, "NM RF hat lines are in use by %s; stop it before starting the CC1101",
+                     holder == RF_SHARED_OWNER_NRF24 ? "the NRF24" : "another CC1101 session");
+            subghz_set_last_error("rf hat lines busy");
+            ok = false;
+        }
+    }
+    if (!ok) {
+        s_pin_csn = -1;
+        s_pin_gdo0 = -1;
+        s_pin_gdo2 = -1;
+        s_pins_shared = false;
+    }
+    return ok;
+}
+
+/* Called once the SPI device is gone. With one GPIO pair per radio, chip
+ * select goes back to a plain output held HIGH so the radio stays deselected
+ * while other devices keep using the bus. On the NM RF hat the same two lines
+ * also serve the other modules (the PN532 uses them as I2C), so there both
+ * are handed back undriven. */
+static void subghz_release_pins(void) {
+    if (s_pins_shared) {
+        if (s_pin_csn >= 0) gpio_reset_pin((gpio_num_t)s_pin_csn);
+        if (s_pin_gdo0 >= 0) gpio_reset_pin((gpio_num_t)s_pin_gdo0);
+    } else if (s_pin_csn >= 0) {
+        gpio_set_level((gpio_num_t)s_pin_csn, 1);
+        gpio_set_direction((gpio_num_t)s_pin_csn, GPIO_MODE_OUTPUT);
+    }
+    if (s_owns_shared_lines) {
+        atomic_store(&g_rf_shared_owner, 0);
+        s_owns_shared_lines = false;
+    }
+    /* Forget the pins: a repeated stop must not touch lines that another
+     * driver may own by then. */
+    s_pin_csn = -1;
+    s_pin_gdo0 = -1;
+    s_pin_gdo2 = -1;
+    s_pins_shared = false;
+}
+
 static bool s_spi_bus_initialized_by_us = false;
 
 static uint8_t s_levels[SUBGHZ_SCANNER_CHANNEL_COUNT];
@@ -187,7 +268,11 @@ static volatile bool s_raw_active = false;
 static volatile bool s_raw_ready = false;
 static volatile bool s_raw_capture_enabled = false;
 static volatile uint32_t s_raw_last_time_us = 0;
-static volatile int32_t s_raw_workbufs[2][SUBGHZ_RAW_MAX_DURATIONS];
+/* Heap-allocated on first use (see subghz_raw_workbufs_ensure). As a static
+ * array this pair of capture buffers costs 8 KB of .bss (and s_shared_buf
+ * below another 4 KB), which a no-PSRAM ESP32 with Wi-Fi and BLE linked in
+ * cannot spare. */
+static volatile int32_t (*s_raw_workbufs)[SUBGHZ_RAW_MAX_DURATIONS] = NULL;
 static volatile uint8_t s_raw_isr_buf_idx = 0;
 static volatile size_t s_raw_worklen = 0;
 static volatile size_t s_raw_completed_len = 0;
@@ -195,12 +280,15 @@ static volatile int s_raw_prev_level = 0;
 static volatile int32_t *s_raw_stream_ptr = NULL;
 static size_t s_raw_stream_count = 0;
 static bool s_raw_capture_pending = false;
-static int32_t s_shared_buf[SUBGHZ_RAW_MAX_DURATIONS];
+static int32_t *s_shared_buf = NULL;
 static size_t s_rx_stream_expected = 0;
 static size_t s_rx_stream_received = 0;
 static uint32_t s_rx_stream_freq_hz = 0;
 static subghz_preset_t s_rx_stream_preset = SUBGHZ_PRESET_OOK270_ASYNC;
-static subghz_decoder_engine_t s_decoder_engine;
+/* Also heap-allocated with the capture buffers (2.8 KB). The macro keeps the
+ * existing `&s_decoder_engine` / `s_decoder_engine.found` call sites as-is. */
+static subghz_decoder_engine_t *s_decoder_engine_p = NULL;
+#define s_decoder_engine (*s_decoder_engine_p)
 static volatile bool s_decode_result_ready = false;
 static volatile uint32_t s_current_freq_hz = 433920000U;
 static volatile uint8_t s_current_freq_idx = 2;
@@ -381,7 +469,9 @@ static void subghz_reset_capture_buffers(void) {
     if (s_edge_queue) {
         xQueueReset(s_edge_queue);
     }
-    subghz_engine_reset(&s_decoder_engine);
+    if (s_decoder_engine_p) {
+        subghz_engine_reset(&s_decoder_engine);
+    }
 }
 
 static void subghz_finalize_raw_capture(bool allow_short_capture) {
@@ -495,7 +585,7 @@ static void IRAM_ATTR subghz_gdo0_isr_handler(void *arg) {
     (void)arg;
     if (!s_raw_capture_enabled) return;
     uint32_t now_us = (uint32_t)esp_timer_get_time();
-    int level = gpio_get_level((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN);
+    int level = gpio_get_level((gpio_num_t)s_pin_gdo0);
 
     if (s_raw_timeout_timer) {
         esp_timer_stop(s_raw_timeout_timer);
@@ -619,12 +709,50 @@ static void subghz_stream_decoded_result(void) {
              res->name, res->bits, (unsigned long long)res->code, (unsigned)freq);
 }
 
+/* The GDO0 edge ISR writes into s_raw_workbufs, so it must exist before the
+ * ISR is installed and must live in internal RAM. It is never freed: the
+ * ISR and the stream reader hold pointers into it across start/stop cycles. */
+static bool subghz_raw_workbufs_ensure(void) {
+    if (!s_decoder_engine_p) {
+        s_decoder_engine_p = heap_caps_calloc(1, sizeof(*s_decoder_engine_p), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!s_raw_workbufs) {
+        /* These hold int32_t durations and are only read and written a word
+         * at a time, so they can live in 32-bit-only memory. On a single-core
+         * ESP32 that is ~38 KB of spare instruction RAM that nothing else can
+         * use, which keeps 8 KB off the scarce general-purpose heap. */
+        s_raw_workbufs = heap_caps_calloc(2, sizeof(*s_raw_workbufs), MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+    }
+    if (!s_decoder_engine_p || !s_raw_workbufs) {
+        ESP_LOGE(TAG, "No memory for SubGHz capture state");
+        return false;
+    }
+    return true;
+}
+
+bool subghz_remote_manager_prepare_buffers(void) {
+    return subghz_raw_workbufs_ensure();
+}
+
+static bool subghz_shared_buf_ensure(void) {
+    if (s_shared_buf) {
+        return true;
+    }
+    s_shared_buf = heap_caps_calloc(SUBGHZ_RAW_MAX_DURATIONS, sizeof(int32_t), MALLOC_CAP_32BIT);
+    if (!s_shared_buf) {
+        ESP_LOGE(TAG, "No memory for replay stream buffer");
+        return false;
+    }
+    return true;
+}
+
 static void subghz_stream_rx_cb(uint8_t channel, const uint8_t *data, size_t length, void *user_data) {
     (void)channel;
     (void)user_data;
     if (!data || length < 2) return;
     uint8_t ver = data[0];
     if (ver != SUBGHZ_STREAM_VERSION && ver != 1) return;
+    if (!subghz_shared_buf_ensure()) return;
 
     uint8_t packet_type = data[1];
 
@@ -705,9 +833,9 @@ static bool subghz_validate_pin_config(void) {
     const int mosi = CONFIG_SUBGHZ_SPI_MOSI_PIN;
     const int miso = CONFIG_SUBGHZ_SPI_MISO_PIN;
     const int sck = CONFIG_SUBGHZ_SPI_SCK_PIN;
-    const int csn = CONFIG_SUBGHZ_CSN_PIN;
-    const int gdo0 = CONFIG_SUBGHZ_GDO0_PIN;
-    const int gdo2 = CONFIG_SUBGHZ_GDO2_PIN;
+    const int csn = rf_pins_subghz_csn();
+    const int gdo0 = rf_pins_subghz_gdo0();
+    const int gdo2 = rf_pins_subghz_gdo2();
 
     if (!GPIO_IS_VALID_OUTPUT_GPIO(mosi)) {
         subghz_set_last_error("invalid MOSI pin");
@@ -729,12 +857,10 @@ static bool subghz_validate_pin_config(void) {
         subghz_set_last_error("invalid GDO0 pin");
         return false;
     }
-#if CONFIG_SUBGHZ_GDO2_PIN >= 0
-    if (!GPIO_IS_VALID_GPIO(gdo2)) {
+    if (gdo2 >= 0 && !GPIO_IS_VALID_GPIO(gdo2)) {
         subghz_set_last_error("invalid GDO2 pin");
         return false;
     }
-#endif
 
     int pins[6] = { mosi, miso, sck, csn, gdo0, gdo2 };
     for (int i = 0; i < 6; i++) {
@@ -756,7 +882,10 @@ static bool subghz_validate_pin_config(void) {
 }
 
 static inline spi_host_device_t subghz_spi_host_from_config(void) {
-#if defined(SPI3_HOST)
+    /* SPI3_HOST is an enum member, not a macro, so `#if defined(SPI3_HOST)`
+     * was always false and the configured host was ignored in favour of
+     * SPI2. Ask the SoC how many general-purpose SPI hosts it has. */
+#if SOC_SPI_PERIPH_NUM > 2
     if (CONFIG_SUBGHZ_SPI_HOST == 2) {
         return SPI2_HOST;
     }
@@ -774,9 +903,28 @@ static esp_err_t subghz_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len)
     spi_transaction_t t;
     memset(&t, 0, sizeof(t));
     t.length = (uint32_t)(len * 8);
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    return spi_device_polling_transmit(s_spi_dev, &t);
+
+    /* A bus this radio joins (the display's or the SD card's) is DMA-backed,
+     * and there the SPI driver heap-allocates a bounce buffer for every
+     * transfer whose buffer is not word-aligned. Callers pass byte arrays,
+     * so copy short transfers through aligned stack words instead. That
+     * keeps the transfer off the heap when the calling task's stack is in
+     * internal RAM; a stack in PSRAM is still bounced by the driver. */
+    uint32_t tx_al[10];
+    uint32_t rx_al[10];
+    if (len > sizeof(tx_al)) {
+        t.tx_buffer = tx;
+        t.rx_buffer = rx;
+        return spi_device_polling_transmit(s_spi_dev, &t);
+    }
+    memcpy(tx_al, tx, len);
+    t.tx_buffer = tx_al;
+    t.rx_buffer = rx ? rx_al : NULL;
+    esp_err_t err = spi_device_polling_transmit(s_spi_dev, &t);
+    if (err == ESP_OK && rx) {
+        memcpy(rx, rx_al, len);
+    }
+    return err;
 }
 
 static esp_err_t cc1101_write_reg(uint8_t reg, uint8_t value) {
@@ -834,24 +982,29 @@ static esp_err_t cc1101_write_patable(const uint8_t *data, size_t len) {
 }
 
 static esp_err_t subghz_hw_start(void) {
+    if (!subghz_raw_workbufs_ensure()) {
+        return ESP_ERR_NO_MEM;
+    }
     s_spi_host = subghz_spi_host_from_config();
+    if (!subghz_latch_pins()) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
     gpio_config_t gdo_cfg = {
-        .pin_bit_mask = (1ULL << CONFIG_SUBGHZ_GDO0_PIN),
+        .pin_bit_mask = (1ULL << s_pin_gdo0),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-#if CONFIG_SUBGHZ_GDO2_PIN >= 0
-    {
-        gdo_cfg.pin_bit_mask |= (1ULL << CONFIG_SUBGHZ_GDO2_PIN);
+    if (s_pin_gdo2 >= 0) {
+        gdo_cfg.pin_bit_mask |= (1ULL << s_pin_gdo2);
     }
-#endif
 
     esp_err_t err = gpio_config(&gdo_cfg);
     if (err != ESP_OK) {
         subghz_set_last_error("gdo config failed");
+        subghz_hw_stop();
         return err;
     }
 
@@ -865,6 +1018,7 @@ static esp_err_t subghz_hw_start(void) {
         err = esp_timer_create(&timer_args, &s_raw_timeout_timer);
         if (err != ESP_OK) {
             subghz_set_last_error("raw timer create failed");
+            subghz_hw_stop();
             return err;
         }
     }
@@ -872,12 +1026,14 @@ static esp_err_t subghz_hw_start(void) {
     esp_err_t isr_ret = gpio_install_isr_service(0);
     if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
         subghz_set_last_error("gpio isr service failed");
+        subghz_hw_stop();
         return isr_ret;
     }
-    gpio_isr_handler_remove((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN);
-    err = gpio_isr_handler_add((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, subghz_gdo0_isr_handler, NULL);
+    gpio_isr_handler_remove((gpio_num_t)s_pin_gdo0);
+    err = gpio_isr_handler_add((gpio_num_t)s_pin_gdo0, subghz_gdo0_isr_handler, NULL);
     if (err != ESP_OK) {
         subghz_set_last_error("gdo0 isr add failed");
+        subghz_hw_stop();
         return err;
     }
 
@@ -900,13 +1056,14 @@ static esp_err_t subghz_hw_start(void) {
 
     if (err != ESP_OK) {
         subghz_set_last_error("spi bus init failed");
+        subghz_hw_stop();
         return err;
     }
 
     spi_device_interface_config_t dev_cfg = {
         .clock_speed_hz = CONFIG_SUBGHZ_SPI_CLOCK_HZ,
         .mode = 0,
-        .spics_io_num = CONFIG_SUBGHZ_CSN_PIN,
+        .spics_io_num = s_pin_csn,
         .queue_size = 1,
     };
 
@@ -918,6 +1075,7 @@ static esp_err_t subghz_hw_start(void) {
             s_spi_bus_initialized_by_us = false;
         }
         s_spi_dev = NULL;
+        subghz_hw_stop();
         return err;
     }
 
@@ -974,9 +1132,9 @@ static esp_err_t subghz_hw_start(void) {
              CONFIG_SUBGHZ_SPI_MOSI_PIN,
              CONFIG_SUBGHZ_SPI_MISO_PIN,
              CONFIG_SUBGHZ_SPI_SCK_PIN,
-             CONFIG_SUBGHZ_CSN_PIN,
-             CONFIG_SUBGHZ_GDO0_PIN,
-             CONFIG_SUBGHZ_GDO2_PIN,
+             s_pin_csn,
+             s_pin_gdo0,
+             s_pin_gdo2,
              version,
              partnum);
 
@@ -1039,7 +1197,10 @@ static void subghz_hw_stop(void) {
     s_radio_ready = false;
     s_raw_capture_enabled = false;
     s_capture_raw_mode_active = false;
-    gpio_isr_handler_remove((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN);
+    if (s_pin_gdo0 >= 0) {
+        gpio_set_intr_type((gpio_num_t)s_pin_gdo0, GPIO_INTR_DISABLE);
+        gpio_isr_handler_remove((gpio_num_t)s_pin_gdo0);
+    }
     if (s_raw_timeout_timer) {
         esp_timer_stop(s_raw_timeout_timer);
     }
@@ -1048,6 +1209,7 @@ static void subghz_hw_stop(void) {
         spi_bus_remove_device(s_spi_dev);
         s_spi_dev = NULL;
     }
+    subghz_release_pins();
 
     if (s_spi_bus_initialized_by_us) {
         spi_bus_free(s_spi_host);
@@ -1263,11 +1425,22 @@ static void subghz_scan_task(void *arg) {
     s_capture_request_ok = false;
     s_capture_completed_id = 0;
     snprintf(s_capture_request_error, sizeof(s_capture_request_error), "none");
+    if (!subghz_raw_workbufs_ensure()) {
+        if (s_stream_to_peer && esp_comm_manager_is_connected()) {
+            esp_comm_manager_send_command("subghz", "state error");
+        }
+        s_subghz_task = NULL;
+        vTaskDeleteWithCaps(NULL);
+        return;
+    }
     subghz_engine_init(&s_decoder_engine);
 
     s_edge_queue = xQueueCreate(SUBGHZ_EDGE_QUEUE_LEN, sizeof(subghz_edge_t));
     s_decoder_task_running = true;
-    xTaskCreatePinnedToCore(subghz_decoder_task, "subghz_dec", 5120, NULL, 15, &s_decoder_task, 1);
+    /* Core 1 where there is one; single-core builds (the classic ESP32 CYD
+     * configs run FreeRTOS unicore) assert on any core id other than 0. */
+    xTaskCreatePinnedToCore(subghz_decoder_task, "subghz_dec", 5120, NULL, 15, &s_decoder_task,
+                            (portNUM_PROCESSORS > 1) ? 1 : 0);
 
     if (subghz_hw_start() != ESP_OK) {
         if (s_stream_to_peer && esp_comm_manager_is_connected()) {
@@ -1279,6 +1452,14 @@ static void subghz_scan_task(void *arg) {
         s_subghz_task = NULL;
         vTaskDeleteWithCaps(NULL);
         return;
+    }
+
+    /* A capture can be requested before this task has brought the radio up
+     * (start only creates the task), and the start itself leaves the GDO0
+     * interrupt disabled. Arm it now for a request that is already waiting. */
+    if (s_raw_capture_enabled && s_pin_gdo0 >= 0) {
+        gpio_set_intr_type((gpio_num_t)s_pin_gdo0, GPIO_INTR_ANYEDGE);
+        ESP_LOGI(TAG, "raw capture armed after radio start (GDO0 intr ANYEDGE)");
     }
 
     bool skip_initial_freq_cycle = true;
@@ -1708,11 +1889,14 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
     rmt_symbol_word_t *symbols = NULL;
 
     s_spi_host = subghz_spi_host_from_config();
+    if (!subghz_latch_pins()) {
+        return false;
+    }
 
-    gpio_isr_handler_remove((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN);
-    gpio_set_level((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, 0);
+    gpio_isr_handler_remove((gpio_num_t)s_pin_gdo0);
+    gpio_set_level((gpio_num_t)s_pin_gdo0, 0);
     gpio_config_t gdo_cfg = {
-        .pin_bit_mask = (1ULL << CONFIG_SUBGHZ_GDO0_PIN),
+        .pin_bit_mask = (1ULL << s_pin_gdo0),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -1721,6 +1905,7 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
     esp_err_t err = gpio_config(&gdo_cfg);
     if (err != ESP_OK) {
         subghz_set_last_error("gdo0 output config failed");
+        subghz_hw_stop();
         return false;
     }
 
@@ -1741,13 +1926,14 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
     }
     if (err != ESP_OK) {
         subghz_set_last_error("spi bus init failed");
+        subghz_hw_stop();
         return false;
     }
 
     spi_device_interface_config_t dev_cfg = {
         .clock_speed_hz = CONFIG_SUBGHZ_SPI_CLOCK_HZ,
         .mode = 0,
-        .spics_io_num = CONFIG_SUBGHZ_CSN_PIN,
+        .spics_io_num = s_pin_csn,
         .queue_size = 1,
     };
     err = spi_bus_add_device(s_spi_host, &dev_cfg, &s_spi_dev);
@@ -1758,6 +1944,7 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
             s_spi_bus_initialized_by_us = false;
         }
         s_spi_dev = NULL;
+        subghz_hw_stop();
         return false;
     }
 
@@ -1773,6 +1960,21 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
     (void)cc1101_strobe(CC1101_STROBE_SIDLE);
     (void)cc1101_strobe(CC1101_STROBE_SFRX);
     (void)cc1101_strobe(CC1101_STROBE_SFTX);
+
+    /* Same presence check as the receive path. Without it a missing module,
+     * or another module switched in on the NM RF hat (where the radios share
+     * chip select), replays into nothing and still reports success. */
+    {
+        uint8_t version = 0;
+        uint8_t partnum = 0;
+        if (cc1101_read_status(CC1101_STATUS_VERSION, &version) != ESP_OK ||
+            cc1101_read_status(CC1101_STATUS_PARTNUM, &partnum) != ESP_OK ||
+            ((version == 0x00 || version == 0xFF) && (partnum == 0x00 || partnum == 0xFF))) {
+            subghz_set_last_error("cc1101 not detected");
+            subghz_hw_stop();
+            return false;
+        }
+    }
 
     err = cc1101_write_reg(CC1101_REG_IOCFG0, 0x2E);
     if (err == ESP_OK) err = cc1101_write_reg(CC1101_REG_IOCFG2, 0x2E);
@@ -1863,7 +2065,7 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
 
     rmt_tx_channel_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
-        .gpio_num = (gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN,
+        .gpio_num = (gpio_num_t)s_pin_gdo0,
         .mem_block_symbols = hw_symbols,
         .resolution_hz = SUBGHZ_RMT_RESOLUTION_HZ,
         .trans_queue_depth = 1,
@@ -1919,9 +2121,9 @@ bool subghz_remote_manager_transmit_raw(const int32_t *durations, size_t count, 
     if (err == ESP_OK) err = rmt_tx_wait_all_done(tx_chan, -1);
 
 tx_cleanup:
-    gpio_set_level((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, 0);
+    gpio_set_level((gpio_num_t)s_pin_gdo0, 0);
     (void)cc1101_strobe(CC1101_STROBE_SIDLE);
-    gpio_set_direction((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, GPIO_MODE_INPUT);
+    gpio_set_direction((gpio_num_t)s_pin_gdo0, GPIO_MODE_INPUT);
 
     if (copy_encoder) rmt_del_encoder(copy_encoder);
     if (tx_chan) { rmt_disable(tx_chan); rmt_del_channel(tx_chan); }
@@ -1953,10 +2155,19 @@ void subghz_remote_manager_set_raw_capture_enabled(bool enabled) {
         s_raw_ready = false;
         s_raw_worklen = 0;
         s_raw_capture_pending = false;
-        gpio_set_intr_type((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, GPIO_INTR_ANYEDGE);
-        ESP_LOGI(TAG, "raw capture enabled (GDO0 intr ANYEDGE)");
+        /* GDO0 is only known and configured while the radio is up. Before
+         * that the request just stays in s_raw_capture_enabled and the
+         * scan task arms the interrupt once the radio has started. */
+        if (s_radio_ready && s_pin_gdo0 >= 0) {
+            gpio_set_intr_type((gpio_num_t)s_pin_gdo0, GPIO_INTR_ANYEDGE);
+            ESP_LOGI(TAG, "raw capture enabled (GDO0 intr ANYEDGE)");
+        } else {
+            ESP_LOGI(TAG, "raw capture requested, armed when the radio is ready");
+        }
     } else if (!enabled && s_raw_capture_enabled) {
-        gpio_set_intr_type((gpio_num_t)CONFIG_SUBGHZ_GDO0_PIN, GPIO_INTR_DISABLE);
+        if (s_pin_gdo0 >= 0) {
+            gpio_set_intr_type((gpio_num_t)s_pin_gdo0, GPIO_INTR_DISABLE);
+        }
         if (s_raw_timeout_timer) {
             esp_timer_stop(s_raw_timeout_timer);
         }
@@ -2257,6 +2468,8 @@ bool subghz_remote_manager_start(bool stream_to_peer) {
     (void)stream_to_peer;
     return false;
 }
+bool subghz_remote_manager_prepare_buffers(void) { return true; }
+
 bool subghz_remote_manager_start_waterfall(bool stream_to_peer) {
     (void)stream_to_peer;
     return false;

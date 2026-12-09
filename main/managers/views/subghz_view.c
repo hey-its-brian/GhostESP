@@ -263,12 +263,14 @@ static bool s_wf_remote_have_cursor = false;
 static uint8_t s_levels[SUBGHZ_SCANNER_CHANNEL_COUNT] = {0};
 static uint8_t s_peaks[SUBGHZ_SCANNER_CHANNEL_COUNT] = {0};
 static uint8_t s_cursor = 0;
-EXT_RAM_BSS_ATTR static int32_t s_capture_raw[SUBGHZ_RAW_MAX_DURATIONS] = {0};
+/* Heap-allocated on first use (see subghz_view_raw_buffers_ensure): as
+ * static arrays these two cost 8 KB of .bss on boards without PSRAM. */
+static int32_t *s_capture_raw = NULL;
 static size_t s_capture_raw_count = 0;
 static uint8_t s_capture_preview_cursor = 0;
 static bool s_capture_buffer_valid = false;
 static char s_capture_name[SUBGHZ_SNAPSHOT_NAME_MAX] = "capture";
-EXT_RAM_BSS_ATTR static int32_t s_remote_raw_work[SUBGHZ_RAW_MAX_DURATIONS] = {0};
+static int32_t *s_remote_raw_work = NULL;
 static size_t s_remote_raw_expected = 0;
 static size_t s_remote_raw_received = 0;
 static subghz_decoded_signal_t s_remote_decoded = {0};
@@ -302,6 +304,7 @@ static void subghz_open_saved_popup(void);
 static void subghz_open_freq_analyzer_popup(void);
 static void subghz_close_freq_analyzer_popup(void);
 static void subghz_open_waterfall_popup(void);
+static bool subghz_view_raw_buffers_ensure(void);
 static void subghz_close_waterfall_popup(void);
 static void subghz_waterfall_row_cb(lv_event_t *e);
 static void subghz_wf_start_btn_cb(lv_event_t *e);
@@ -2364,6 +2367,45 @@ static void subghz_wf_reset_composite(void) {
     portEXIT_CRITICAL(&s_wf_composite_lock);
 }
 
+/* Heap left untouched when the waterfall framebuffer has to come out of the
+ * general-purpose heap. */
+#define WF_FB_HEAP_RESERVE_BYTES (16 * 1024)
+
+/* The waterfall draws into an off-screen framebuffer. At full size that is
+ * width x height x 2 bytes (about 74 KB on a 240x320 screen), which only
+ * boards with PSRAM can spare. Try full size first, then halves, thirds and
+ * quarters, and report the factor so the canvas can be scaled back up.
+ *
+ * Memory is tried in this order: PSRAM; spare instruction RAM (single-core
+ * ESP32 with IRAM_AS_8BIT_ACCESSIBLE_MEMORY, otherwise this region is empty
+ * and the test simply fails); then the general heap, but only while it keeps
+ * WF_FB_HEAP_RESERVE_BYTES free for everything else. */
+static lv_color_t *subghz_wf_alloc_fb(lv_coord_t full_w, lv_coord_t full_h,
+                                      lv_coord_t *out_w, lv_coord_t *out_h, int *out_scale) {
+    for (int scale = 1; scale <= 4; scale++) {
+        lv_coord_t w = full_w / scale;
+        lv_coord_t h = full_h / scale;
+        if (w < 8 || h < 8) {
+            break;
+        }
+        size_t bytes = (size_t)w * (size_t)h * sizeof(lv_color_t);
+        lv_color_t *fb = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!fb && heap_caps_get_largest_free_block(MALLOC_CAP_IRAM_8BIT) >= bytes) {
+            fb = heap_caps_calloc(1, bytes, MALLOC_CAP_IRAM_8BIT);
+        }
+        if (!fb && heap_caps_get_free_size(MALLOC_CAP_DEFAULT) >= bytes + WF_FB_HEAP_RESERVE_BYTES) {
+            fb = calloc(1, bytes);
+        }
+        if (fb) {
+            *out_w = w;
+            *out_h = h;
+            *out_scale = scale;
+            return fb;
+        }
+    }
+    return NULL;
+}
+
 static bool subghz_wf_render_line(const uint8_t *levels, uint16_t count) {
     if (!s_wf_fb || !s_wf_line || s_wf_fb_w <= 0 || s_wf_fb_h <= 0) return false;
     if (!levels || count < 2) return false;
@@ -2612,17 +2654,28 @@ static void subghz_open_waterfall_popup(void) {
     }
 
     s_wf_canvas = lv_canvas_create(s_wf_graph);
-    s_wf_fb_w = inner_w;
-    s_wf_fb_h = graph_h;
     free(s_wf_fb);
     free(s_wf_line);
     free(s_wf_prev_row);
-    s_wf_fb = heap_caps_calloc((size_t)s_wf_fb_w * (size_t)s_wf_fb_h, sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_wf_line = heap_caps_calloc((size_t)s_wf_fb_w, sizeof(uint8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_wf_prev_row = heap_caps_calloc((size_t)s_wf_fb_w, sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_wf_fb) s_wf_fb = calloc((size_t)s_wf_fb_w * (size_t)s_wf_fb_h, sizeof(lv_color_t));
-    if (!s_wf_line) s_wf_line = calloc((size_t)s_wf_fb_w, sizeof(uint8_t));
-    if (!s_wf_prev_row) s_wf_prev_row = calloc((size_t)s_wf_fb_w, sizeof(lv_color_t));
+    s_wf_fb = NULL;
+    s_wf_line = NULL;
+    s_wf_prev_row = NULL;
+    /* Let the long-lived capture buffers claim their memory before the
+     * framebuffer is sized, so the two never compete for the same block. */
+    (void)subghz_view_raw_buffers_ensure();
+    if (!s_remote_mode) {
+        (void)subghz_remote_manager_prepare_buffers();
+    }
+    int wf_scale = 1;
+    s_wf_fb_w = inner_w;
+    s_wf_fb_h = graph_h;
+    s_wf_fb = subghz_wf_alloc_fb(inner_w, graph_h, &s_wf_fb_w, &s_wf_fb_h, &wf_scale);
+    if (s_wf_fb) {
+        s_wf_line = heap_caps_calloc((size_t)s_wf_fb_w, sizeof(uint8_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_wf_prev_row = heap_caps_calloc((size_t)s_wf_fb_w, sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_wf_line) s_wf_line = calloc((size_t)s_wf_fb_w, sizeof(uint8_t));
+        if (!s_wf_prev_row) s_wf_prev_row = calloc((size_t)s_wf_fb_w, sizeof(lv_color_t));
+    }
     if (s_wf_fb && s_wf_line) {
         lv_color_t black = lv_color_black();
         for (int i = 0; i < s_wf_fb_w * s_wf_fb_h; i++) {
@@ -2631,7 +2684,15 @@ static void subghz_open_waterfall_popup(void) {
         lv_canvas_set_buffer(s_wf_canvas, s_wf_fb, s_wf_fb_w, s_wf_fb_h, LV_IMG_CF_TRUE_COLOR);
         lv_obj_set_size(s_wf_canvas, s_wf_fb_w, s_wf_fb_h);
         lv_img_set_antialias(s_wf_canvas, false);
+        if (wf_scale > 1) {
+            /* Scale from the top-left corner so the image still fills the graph. */
+            lv_img_set_pivot(s_wf_canvas, 0, 0);
+            lv_img_set_zoom(s_wf_canvas, (uint16_t)(LV_IMG_ZOOM_NONE * wf_scale));
+            ESP_LOGW(TAG, "Waterfall framebuffer reduced to %dx%d (1/%d scale) to fit memory",
+                     (int)s_wf_fb_w, (int)s_wf_fb_h, wf_scale);
+        }
     } else {
+        ESP_LOGE(TAG, "No memory for a waterfall framebuffer at any scale");
         free(s_wf_fb);
         free(s_wf_line);
         free(s_wf_prev_row);
@@ -2724,7 +2785,43 @@ static void subghz_waterfall_row_cb(lv_event_t *e) {
     subghz_open_waterfall_popup();
 }
 
+/* Every function that touches s_capture_raw or s_remote_raw_work calls this
+ * first. Order of preference: PSRAM where a board has it, then 32-bit-only
+ * internal memory (spare instruction RAM on a single-core ESP32, fine for
+ * int32_t data), then the general heap. */
+static int32_t *subghz_view_alloc_raw_buffer(void) {
+    static const uint32_t caps[] = {
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT,
+        MALLOC_CAP_8BIT,
+    };
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        int32_t *buf = heap_caps_calloc(SUBGHZ_RAW_MAX_DURATIONS, sizeof(int32_t), caps[i]);
+        if (buf) {
+            return buf;
+        }
+    }
+    return NULL;
+}
+
+static bool subghz_view_raw_buffers_ensure(void) {
+    if (!s_capture_raw) {
+        s_capture_raw = subghz_view_alloc_raw_buffer();
+    }
+    if (!s_remote_raw_work) {
+        s_remote_raw_work = subghz_view_alloc_raw_buffer();
+    }
+    if (!s_capture_raw || !s_remote_raw_work) {
+        ESP_LOGE(TAG, "No memory for SubGHz capture buffers");
+        return false;
+    }
+    return true;
+}
+
 static void subghz_capture_primary_btn_cb(lv_event_t *e) {
+    if (!subghz_view_raw_buffers_ensure()) {
+        return;
+    }
     ESP_LOGI(TAG,
              "capture primary pressed src=%s ready=%d mode=%s stop_pending=%d raw_count=%lu",
              e ? "lvgl" : "internal",
@@ -3047,6 +3144,9 @@ static void subghz_saved_delete_btn_cb(lv_event_t *e) {
 }
 
 static void subghz_capture_mark_ready(void) {
+    if (!subghz_view_raw_buffers_ensure()) {
+        return;
+    }
     s_capture_stop_pending = false;
     s_capture_stop_deadline_us = 0;
     s_capture_buffer_valid = true;
@@ -3322,6 +3422,9 @@ static void subghz_list_row_cb(lv_event_t *e) {
 
 static void subghz_timer_cb(lv_timer_t *timer) {
     (void)timer;
+    if (!subghz_view_raw_buffers_ensure()) {
+        return;
+    }
 
     bool scanner_popup_open = s_popup && lv_obj_is_valid(s_popup);
     bool capture_popup_open = s_capture_popup && lv_obj_is_valid(s_capture_popup);
@@ -3563,6 +3666,9 @@ static void subghz_stream_rx_cb(uint8_t channel, const uint8_t *data, size_t len
     (void)user_data;
 
     if (!data || length < 2) {
+        return;
+    }
+    if (!subghz_view_raw_buffers_ensure()) {
         return;
     }
     uint8_t ver = data[0];

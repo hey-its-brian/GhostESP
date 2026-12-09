@@ -16,7 +16,40 @@
 
 #define S_TAG "SETTINGS"
 
+#if defined(CONFIG_IDF_TARGET_ESP32) && (defined(CONFIG_HAS_NRF24) || defined(CONFIG_HAS_SUBGHZ))
+// Classic ESP32 with a hand-wired NRF24 and/or CC1101: true when one of the
+// radio's pins is a GhostLink UART default (TX GPIO17 / RX GPIO16).
+static bool settings_dualcomm_defaults_hit_radio_pins(void) {
+  const int radio_pins[] = {
+#ifdef CONFIG_HAS_NRF24
+      CONFIG_NRF24_CSN_PIN,      CONFIG_NRF24_CE_PIN,       CONFIG_NRF24_SPI_MOSI_PIN,
+      CONFIG_NRF24_SPI_MISO_PIN, CONFIG_NRF24_SPI_SCK_PIN,
+#endif
+#ifdef CONFIG_HAS_SUBGHZ
+      CONFIG_SUBGHZ_CSN_PIN,      CONFIG_SUBGHZ_GDO0_PIN,    CONFIG_SUBGHZ_GDO2_PIN,
+      CONFIG_SUBGHZ_SPI_MOSI_PIN, CONFIG_SUBGHZ_SPI_MISO_PIN, CONFIG_SUBGHZ_SPI_SCK_PIN,
+#endif
+  };
+  for (size_t i = 0; i < sizeof(radio_pins) / sizeof(radio_pins[0]); i++) {
+    if (radio_pins[i] == 17 || radio_pins[i] == 16) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
 static bool settings_should_use_noop_dualcomm_pins(void) {
+#if defined(CONFIG_IDF_TARGET_ESP32) && (defined(CONFIG_HAS_NRF24) || defined(CONFIG_HAS_SUBGHZ))
+  // The UART idles HIGH but pulses LOW whenever it sends, so a GhostLink TX
+  // pin that doubles as a radio chip select would select that radio in the
+  // middle of SD card traffic on the shared SPI bus. Park the UART instead,
+  // overriding saved pins too so a board upgraded from a stock build needs no
+  // NVS erase.
+  if (settings_dualcomm_defaults_hit_radio_pins()) {
+    return true;
+  }
+#endif
 #if defined(CONFIG_CROWPANEL_ADVANCED_P4) && defined(CONFIG_HAS_LORA)
   // CrowPanel P4 wireless-module mode: the GhostLink UART defaults (TX GPIO6 /
   // RX GPIO7) are the SX1262 SPI MOSI/MISO. Park them instead of fighting the
@@ -165,6 +198,13 @@ static const char *NVS_LOCKSCREEN_OBF_KEY = "ls_obf";
 static const char *NVS_LOCKSCREEN_TIMEOUT_KEY = "ls_tout";
 static const char *NVS_LOCKSCREEN_WAKE_KEY = "ls_wake";
 static const char *NVS_LOCKSCREEN_SLIDE_KEY = "ls_slide";
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+static const char *NVS_NM_RF_HAT_KEY = "nm_rf_hat";
+static const char *NVS_NM_RF_HAT_FLIP_KEY = "nm_rf_flip";
+// Latched by the first load of G_Settings; see nm_rf_hat_active().
+static bool s_nm_rf_hat_boot_latched = false;
+static bool s_nm_rf_hat_boot_active = false;
+#endif
 
 // Wardriving NVS keys
 static const char *NVS_WD_HOP_PRIMARY_KEY = "wd_hop_prim";
@@ -346,6 +386,10 @@ void settings_set_defaults(FSettings *settings) {
   settings->lockscreen_timeout_sec = 0;    // Off
   settings->lockscreen_wake_lock = true;  // Default to locking on wake
   settings->lockscreen_slide_unlock = true; // Touch boards: slide-to-unlock on by default (opt-out)
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  settings->nm_rf_hat_enabled = false;
+  settings->nm_rf_hat_flip = false;
+#endif
 
 #ifdef CONFIG_WITH_STATUS_DISPLAY
   settings->status_idle_animation = IDLE_ANIM_GAME_OF_LIFE;
@@ -1145,6 +1189,20 @@ void settings_load(FSettings *settings) {
   if (err == ESP_OK) {
     settings->lockscreen_slide_unlock = (bool)value_u8;
   }
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  err = nvs_get_u8(nvsHandle, NVS_NM_RF_HAT_KEY, &value_u8);
+  if (err == ESP_OK) {
+    settings->nm_rf_hat_enabled = (value_u8 != 0);
+  }
+  err = nvs_get_u8(nvsHandle, NVS_NM_RF_HAT_FLIP_KEY, &value_u8);
+  if (err == ESP_OK) {
+    settings->nm_rf_hat_flip = (value_u8 != 0);
+  }
+  if (settings == &G_Settings && !s_nm_rf_hat_boot_latched) {
+    s_nm_rf_hat_boot_active = settings->nm_rf_hat_enabled;
+    s_nm_rf_hat_boot_latched = true;
+  }
+#endif
 
   // Load wardriving settings
   uint16_t value_u16_wd = 0;
@@ -1560,6 +1618,12 @@ void settings_persist_setting(SettingsType setting) {
             err = nvs_set_u8(nvsHandle, NVS_LOCKSCREEN_SLIDE_KEY, G_Settings.lockscreen_slide_unlock ? 1 : 0);
             key = NVS_LOCKSCREEN_SLIDE_KEY;
             break;
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+        case SETTING_NM_RF_HAT:
+            err = nvs_set_u8(nvsHandle, NVS_NM_RF_HAT_KEY, G_Settings.nm_rf_hat_enabled ? 1 : 0);
+            key = NVS_NM_RF_HAT_KEY;
+            break;
+#endif
         case SETTING_WD_HOP_PRIMARY:
             err = nvs_set_u16(nvsHandle, NVS_WD_HOP_PRIMARY_KEY, G_Settings.wd_hop_primary_ms);
             key = NVS_WD_HOP_PRIMARY_KEY;
@@ -1876,6 +1940,10 @@ esp_err_t settings_save(const FSettings *settings) {
     NVS_SET(nvs_set_u16(nvsHandle, NVS_LOCKSCREEN_TIMEOUT_KEY, settings->lockscreen_timeout_sec));
     NVS_SET(nvs_set_u8(nvsHandle, NVS_LOCKSCREEN_WAKE_KEY, settings->lockscreen_wake_lock ? 1 : 0));
     NVS_SET(nvs_set_u8(nvsHandle, NVS_LOCKSCREEN_SLIDE_KEY, settings->lockscreen_slide_unlock ? 1 : 0));
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    NVS_SET(nvs_set_u8(nvsHandle, NVS_NM_RF_HAT_KEY, settings->nm_rf_hat_enabled ? 1 : 0));
+    NVS_SET(nvs_set_u8(nvsHandle, NVS_NM_RF_HAT_FLIP_KEY, settings->nm_rf_hat_flip ? 1 : 0));
+#endif
 
     NVS_SET(nvs_set_u16(nvsHandle, NVS_WD_HOP_PRIMARY_KEY, settings->wd_hop_primary_ms));
     NVS_SET(nvs_set_u16(nvsHandle, NVS_WD_HOP_HELPER_KEY, settings->wd_hop_helper_ms));
@@ -2877,6 +2945,31 @@ void settings_set_touch_drag_scroll(FSettings *settings, bool enabled) {
 
 bool settings_get_touch_drag_scroll(const FSettings *settings) {
   return settings ? settings->touch_drag_scroll : true;
+}
+
+// NM-CYD-C5 RF hat getters and setters (stubs when the board option is off)
+void settings_set_nm_rf_hat_enabled(FSettings *settings, bool enabled) {
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  if (settings) settings->nm_rf_hat_enabled = enabled;
+#else
+  (void)settings;
+  (void)enabled;
+#endif
+}
+bool settings_get_nm_rf_hat_enabled(const FSettings *settings) {
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  return settings && settings->nm_rf_hat_enabled;
+#else
+  (void)settings;
+  return false;
+#endif
+}
+bool nm_rf_hat_active(void) {
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  return s_nm_rf_hat_boot_active;
+#else
+  return false;
+#endif
 }
 
 // Lockscreen getters and setters

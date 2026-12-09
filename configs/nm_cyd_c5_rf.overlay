@@ -1,0 +1,82 @@
+# GhostESP overlay: NM-CYD-C5 (NerdMiner 2.8" CYD, ESP32-C5) with add-on radios.
+#
+# This is not a full sdkconfig. scripts/build_nm_cyd_c5_rf.sh appends it to the
+# stock configs/sdkconfig.NM-CYD-C5, so the display, touch and SD settings stay
+# exactly as the stock build has them and only the lines below change. Later
+# lines win, which is how the overrides take effect.
+#
+# The ESP32-C5 has a single general-purpose SPI host (SPI2). The display, the
+# touch controller and the SD card already share it, so both radios join that
+# same bus (MOSI 7, MISO 2, SCK 6) and only add a chip select each.
+#
+# Two wirings are supported and picked at runtime by the "NM RF Hat" setting
+# (see include/managers/rf_pins.h):
+#
+#   Setting OFF, hand-wired, everything connected at once (ESP32-C5 GPIOs):
+#     Shared SPI bus:  MOSI 7, MISO 2, SCK 6
+#     NRF24L01:        CSN 13, CE 14   (the native USB pads, see below)
+#     CC1101:          CSN 0,  GDO0 26
+#     PN532 (I2C):     SDA 9,  SCL 8
+#     GPS:             module TX -> 4, module RX <- 5
+#
+#   Setting ON, NM-RF-HAT, one module powered at a time by its DIP switch:
+#     CC1101 / NRF24 CSN and PN532 SDA: 9
+#     CC1101 GDO0, NRF24 CE and PN532 SCL: 8
+#     GPS: same as above (hat UART header, fed from the board's P5 port)
+
+# --- NM-CYD-C5 RF hat runtime option --------------------------------------
+# Compiles in the "NM RF Hat" setting (landscape UI, hat pin map). The setting
+# itself defaults to off, so a bare board behaves like the stock build.
+CONFIG_NM_CYD_C5_RF_HAT=y
+
+# --- Console ---------------------------------------------------------------
+# The stock config puts the console on GPIO 4/5, the board's P5 port. That
+# port is where the GPS goes (it is also what the hat's GPS header connects
+# to), so move the console to UART0's own pins (TX 11, RX 12). Those are wired
+# to the CH340, which makes the console show up on the USB-C port.
+# CONFIG_ESP_CONSOLE_UART_CUSTOM is not set
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# GPIO 13/14 are the native USB pads (the board's second USB-C socket). The
+# hand-wired NRF24 uses them because the board has no other free pins, so the
+# USB-Serial-JTAG secondary console must not claim them. With a radio wired
+# there, leave that socket empty and use the CH340 socket for everything.
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# --- NRF24L01 (2.4 GHz analyzer) ------------------------------------------
+CONFIG_HAS_NRF24=y
+CONFIG_NRF24_SPI_HOST=2
+CONFIG_NRF24_SPI_MOSI_PIN=7
+CONFIG_NRF24_SPI_MISO_PIN=2
+CONFIG_NRF24_SPI_SCK_PIN=6
+CONFIG_NRF24_CSN_PIN=13
+CONFIG_NRF24_CE_PIN=14
+# 4 MHz rather than the 8 MHz default: jumper leads on a bus shared with the
+# display.
+CONFIG_NRF24_SPI_CLOCK_HZ=4000000
+
+# --- CC1101 (sub-GHz) ------------------------------------------------------
+CONFIG_HAS_SUBGHZ=y
+CONFIG_SUBGHZ_SPI_HOST=2
+CONFIG_SUBGHZ_SPI_MOSI_PIN=7
+CONFIG_SUBGHZ_SPI_MISO_PIN=2
+CONFIG_SUBGHZ_SPI_SCK_PIN=6
+# GDO0 carries the pulse timing, so it gets a clean pin (26, also the speaker
+# amplifier input: unplug the speaker when a CC1101 is wired here).
+CONFIG_SUBGHZ_CSN_PIN=0
+CONFIG_SUBGHZ_GDO0_PIN=26
+CONFIG_SUBGHZ_GDO2_PIN=-1
+
+# --- PN532 NFC/RFID (I2C) --------------------------------------------------
+# GPIO 8/9 is the board's I2C connector (CN1) and already has 4.7k pull-ups.
+CONFIG_NFC_PN532=y
+CONFIG_NFC_SDA_PIN=9
+CONFIG_NFC_SCL_PIN=8
+CONFIG_NFC_IRQ_PIN=-1
+CONFIG_NFC_RST_PIN=-1
+
+# --- GPS -------------------------------------------------------------------
+# RX is the ESP's receive pin (wire it to the module's TX), TX the reverse.
+CONFIG_HAS_GPS=y
+CONFIG_GPS_UART_RX_PIN=4
+CONFIG_GPS_UART_TX_PIN=5

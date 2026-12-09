@@ -1488,6 +1488,35 @@ void esp_comm_manager_init(gpio_num_t tx_pin, gpio_num_t rx_pin, uint32_t baud_r
         return;
     }
 
+#if defined(CONFIG_ESP_CONSOLE_UART_TX_GPIO) && defined(CONFIG_ESP_CONSOLE_UART_RX_GPIO)
+    {
+        const int console_tx = CONFIG_ESP_CONSOLE_UART_TX_GPIO;
+        const int console_rx = CONFIG_ESP_CONSOLE_UART_RX_GPIO;
+#elif defined(CONFIG_ESP_CONSOLE_UART_DEFAULT) && defined(CONFIG_ESP_CONSOLE_UART_NUM) && \
+    defined(U0TXD_GPIO_NUM) && defined(U0RXD_GPIO_NUM)
+    {
+        const int console_tx = (CONFIG_ESP_CONSOLE_UART_NUM == 0) ? U0TXD_GPIO_NUM : -1;
+        const int console_rx = (CONFIG_ESP_CONSOLE_UART_NUM == 0) ? U0RXD_GPIO_NUM : -1;
+#else
+    {
+        const int console_tx = -1;
+        const int console_rx = -1;
+#endif
+        /* Every caller ends up here (boot, GPS teardown, commsetpins), so this
+         * is the one place that keeps GhostLink off the serial console's pads.
+         * The NM-CYD-C5 radio build has the console on 11/12, which is also
+         * where this board's GhostLink default resolves to: a second UART on
+         * the same pins silences the console and garbles the link. */
+        const int tx = (int)resolved_tx;
+        const int rx = (int)resolved_rx;
+        if (console_tx >= 0 && console_rx >= 0 &&
+            ((tx >= 0 && (tx == console_tx || tx == console_rx)) ||
+             (rx >= 0 && (rx == console_tx || rx == console_rx)))) {
+            printf("GhostLink pins TX=%d RX=%d are the console UART pins; GhostLink left off\n", tx, rx);
+            return;
+        }
+    }
+
     /* If another subsystem (e.g. GPS NMEA parser) already owns this UART, do not init DualComm. */
     // prefer PSRAM if available, fall back to internal RAM (e.g. ESP32-C6 lacks SPIRAM)
     s_comm_manager = heap_caps_calloc(1, sizeof(esp_comm_manager_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

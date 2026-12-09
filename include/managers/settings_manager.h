@@ -210,6 +210,8 @@ typedef enum {
     SETTING_DEVICE_NRF24,
     SETTING_DEVICE_SD,
     SETTING_DEVICE_RGB,
+    // Appended last so existing SettingsType values stay stable
+    SETTING_NM_RF_HAT,
 } SettingsType;
 
 /* 16 slots x 64B names. The NVS blob is [count][FAVORITES_MAX x 64]; older
@@ -400,6 +402,11 @@ typedef struct {
     uint16_t lockscreen_timeout_sec;   // Auto-lock after inactivity (0=off)
     bool lockscreen_wake_lock;        // Lock on wake-from-sleep
     bool lockscreen_slide_unlock;     // Touch-only: Apple-style slide-to-unlock (no-PIN mode)
+
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    bool nm_rf_hat_enabled;           // NerdMiner RF hat fitted: landscape UI + hat pin map (applied at boot)
+    bool nm_rf_hat_flip;              // Landscape the other way round (ROT_270 instead of ROT_90)
+#endif
 
     // Wardriving settings
     uint16_t wd_hop_primary_ms;      // Primary chip hop interval (50-500ms)
@@ -735,6 +742,15 @@ void settings_set_lockscreen_wake_lock(FSettings *settings, bool enabled);
 bool settings_get_lockscreen_wake_lock(const FSettings *settings);
 void settings_set_lockscreen_slide_unlock(FSettings *settings, bool enabled);
 bool settings_get_lockscreen_slide_unlock(const FSettings *settings);
+
+// NM-CYD-C5 RF hat. The getters exist on every board and return false when
+// CONFIG_NM_CYD_C5_RF_HAT is off, so callers need no #ifdef.
+void settings_set_nm_rf_hat_enabled(FSettings *settings, bool enabled);
+bool settings_get_nm_rf_hat_enabled(const FSettings *settings);
+// The setting as it was in NVS at boot, not the live value: the hat changes
+// pin ownership, so a toggle only takes effect after a reboot. False until
+// settings are loaded. Safe to call from any task.
+bool nm_rf_hat_active(void);
 
 // Wardriving settings
 void settings_set_wd_hop_primary_ms(FSettings *settings, uint16_t ms);

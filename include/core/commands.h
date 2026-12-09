@@ -299,6 +299,9 @@ void handle_subghz_cmd(int argc, char **argv);
 // NRF24 analyzer
 void handle_nrf24_cmd(int argc, char **argv);
 
+// Add-on module wiring self-test (CC1101, nRF24, GPS, NFC, SD)
+void handle_radiotest_cmd(int argc, char **argv);
+
 // LoRa (SX1262/SX1276/LLCC68, Meshtastic-lite target)
 void handle_lora_cmd(int argc, char **argv);
 

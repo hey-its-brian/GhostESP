@@ -26,6 +26,10 @@ typedef enum {
 
 bool subghz_remote_manager_start(bool stream_to_peer);
 bool subghz_remote_manager_start_waterfall(bool stream_to_peer);
+/* Allocates the scanner's capture buffers now instead of on first start, so a
+ * caller about to take a large block (the waterfall framebuffer) can let them
+ * claim their memory first. Safe to call repeatedly. */
+bool subghz_remote_manager_prepare_buffers(void);
 void subghz_remote_manager_stop(void);
 void subghz_remote_manager_set_paused(bool paused);
 bool subghz_remote_manager_is_running(void);

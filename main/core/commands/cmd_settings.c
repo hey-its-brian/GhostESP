@@ -82,6 +82,11 @@ static const SettingDescriptor k_settings_desc[] = {
 #ifdef CONFIG_BANSHEE_LITE_C5
     {"auto_flip", ST_BOOL, OFF(auto_flip_enabled), "Display", 0, 0, 0},
 #endif
+    {"lockscreen", ST_BOOL, OFF(lockscreen_enabled), "Display", 0, 0, 0},
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    {"nm_rf_hat", ST_BOOL, OFF(nm_rf_hat_enabled), "Display", 0, 0, 0},
+    {"nm_rf_hat_flip", ST_BOOL, OFF(nm_rf_hat_flip), "Display", 0, 0, 0},
+#endif
     {"terminal_color", ST_COLOR_HEX, OFF(terminal_text_color), "Display", 0, 0, 0},
     {"terminal_font_size", ST_U8, OFF(terminal_font_size), "Display", 0, 0, 2},
     {"menu_theme", ST_U8, OFF(menu_theme), "Display", 0, 0, THEME_PALETTE_THEME_COUNT - 1},
@@ -632,6 +637,11 @@ void handle_settings_cmd(int argc, char **argv) {
 #ifdef CONFIG_BANSHEE_LITE_C5
          glog("    auto_flip        - Auto-rotate between portrait and landscape (true/false)\n");
 #endif
+         glog("    lockscreen        - Show the lock screen at boot/wake (true/false)\n");
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+         glog("    nm_rf_hat         - NM RF hat: landscape screen, radios on the hat's shared pins; reboot to apply (true/false)\n");
+         glog("    nm_rf_hat_flip    - NM RF hat: turn the landscape screen the other way up; reboot to apply (true/false)\n");
+#endif
          glog("    terminal_color    - Terminal text color (hex)\n");
         glog("    terminal_font_size - Terminal font size (0=Small,1=Normal,2=Large)\n");
         glog("    menu_theme        - Menu theme palette index\n");
@@ -730,6 +740,10 @@ void handle_settings_cmd(int argc, char **argv) {
         settings_normalize_modes(settings);
         settings_save(settings);
         log_set_confirmation(d, settings);
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+        // Orientation and the radio pin map are only read at boot.
+        if (strncmp(d->name, "nm_rf_hat", 9) == 0) glog("Saved. Run 'reboot' to apply\n");
+#endif
         return;
     }
 

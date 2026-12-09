@@ -1075,7 +1075,14 @@ nmea_parser_handle_t nmea_parser_init(const nmea_parser_config_t *config) {
     ESP_LOGE(GPS_TAG, "config uart parameter failed");
     goto err_uart_config;
   }
-  if (uart_set_pin(esp_gps->uart_port, UART_PIN_NO_CHANGE, config->uart.rx_pin,
+  /* TX is optional: -1 equals UART_PIN_NO_CHANGE and leaves the ESP TX
+   * signal unrouted, which is the receive-only wiring most boards use. */
+#ifdef CONFIG_GPS_UART_TX_PIN
+  const int gps_tx_pin = CONFIG_GPS_UART_TX_PIN;
+#else
+  const int gps_tx_pin = UART_PIN_NO_CHANGE;
+#endif
+  if (uart_set_pin(esp_gps->uart_port, gps_tx_pin, config->uart.rx_pin,
                    UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
     ESP_LOGE(GPS_TAG, "config uart gpio failed");
     goto err_uart_config;

@@ -1,0 +1,74 @@
+# GhostESP overlay: 2.8" resistive-touch CYD (ESP32-WROOM-32) with add-on radios.
+#
+# This is not a full sdkconfig. scripts/build_cyd_rf.sh appends it to one of the
+# stock CYD board configs (CYDDualUSB, CYDMicroUSB, CYD2432S028R), so the display
+# and touch settings stay exactly as the stock build has them and only the lines
+# below change. Later lines win, which is how the overrides take effect.
+#
+# Wiring this overlay assumes (ESP32-WROOM-32 pads):
+#   Shared SPI bus (also the SD card): MOSI 23, MISO 19, SCK 18
+#   NRF24L01:  CSN 17, CE 16
+#   CC1101:    CSN 27, GDO0 22
+#   PN532:     SDA 4, SCL 26 (I2C)
+#   GPS:       module TX -> 35
+#   IR LED:    12 (output)      IR receiver: 34 (input only)
+
+# --- Onboard RGB LED: off -------------------------------------------------
+# The LED sits on GPIO 4/16/17, which this build hands to the PN532 and NRF24.
+# Leaving the LED driver on would fight both of them.
+CONFIG_NUM_LEDS=0
+CONFIG_RED_RGB_PIN=-1
+CONFIG_GREEN_RGB_PIN=-1
+CONFIG_BLUE_RGB_PIN=-1
+
+# --- NRF24L01 (2.4 GHz analyzer) ------------------------------------------
+# Host 3 is the bus the SD card already owns on ESP32, so the radio joins it
+# as a second device instead of opening a bus of its own.
+CONFIG_HAS_NRF24=y
+CONFIG_NRF24_SPI_HOST=3
+CONFIG_NRF24_SPI_MOSI_PIN=23
+CONFIG_NRF24_SPI_MISO_PIN=19
+CONFIG_NRF24_SPI_SCK_PIN=18
+CONFIG_NRF24_CSN_PIN=17
+CONFIG_NRF24_CE_PIN=16
+# 4 MHz rather than the 8 MHz default: hand-soldered leads on a shared bus.
+CONFIG_NRF24_SPI_CLOCK_HZ=4000000
+
+# --- CC1101 (sub-GHz) ------------------------------------------------------
+CONFIG_HAS_SUBGHZ=y
+CONFIG_SUBGHZ_SPI_HOST=3
+CONFIG_SUBGHZ_SPI_MOSI_PIN=23
+CONFIG_SUBGHZ_SPI_MISO_PIN=19
+CONFIG_SUBGHZ_SPI_SCK_PIN=18
+CONFIG_SUBGHZ_CSN_PIN=27
+CONFIG_SUBGHZ_GDO0_PIN=22
+CONFIG_SUBGHZ_GDO2_PIN=-1
+
+# --- Infrared --------------------------------------------------------------
+# TX on 12: the display never drives its MISO line in this build (half-duplex),
+# so the pad is free as an output. It is a boot strap that must read LOW at
+# reset, so the IR driver must never pull it up.
+# RX on 34: input-only pad shared with the onboard light sensor.
+# Both can be changed at runtime in Settings without rebuilding.
+CONFIG_HAS_INFRARED=y
+CONFIG_INFRARED_LED_PIN=12
+CONFIG_HAS_INFRARED_RX=y
+CONFIG_INFRARED_RX_PIN=34
+
+# --- PN532 NFC/RFID (I2C) --------------------------------------------------
+CONFIG_NFC_PN532=y
+CONFIG_NFC_SDA_PIN=4
+CONFIG_NFC_SCL_PIN=26
+CONFIG_NFC_IRQ_PIN=-1
+CONFIG_NFC_RST_PIN=-1
+
+# --- GPS -------------------------------------------------------------------
+CONFIG_HAS_GPS=y
+CONFIG_GPS_UART_RX_PIN=35
+
+# --- Memory ----------------------------------------------------------------
+# The stock CYD configs run FreeRTOS single-core, which leaves ~38 KB of
+# instruction RAM unused. The sub-GHz capture buffers are allocated there as
+# 32-bit data. This option makes byte-wise or unaligned access to that memory
+# safe (trapped and emulated) instead of a crash, should any code path do it.
+CONFIG_ESP32_IRAM_AS_8BIT_ACCESSIBLE_MEMORY=y

@@ -18,6 +18,9 @@
 #include "managers/rgb_manager.h"
 #include "managers/sd_card_manager.h"
 #include "managers/settings_manager.h"
+#include "managers/rf_pins.h"
+#include "soc/uart_pins.h"
+#include <stdatomic.h>
 #include "managers/ota_manager.h"
 #include "managers/peer_ota_manager.h"
 #include "managers/peer_storage_manager.h"
@@ -715,6 +718,11 @@ static void deferred_sd_init_task(void *arg) {
     vTaskDelete(NULL);
 }
 
+/* Which radio driver holds the NM RF hat's two shared lines (0 = none).
+ * The NRF24 and CC1101 drivers claim it in hat mode, where every module
+ * sits on the same pins, so two of them cannot run at once. */
+atomic_int g_rf_shared_owner = 0;
+
 void app_main(void) {
 #if defined(CONFIG_IDF_TARGET_ESP32) && defined(CONFIG_BT_ENABLED)
     /* BLE is only used on demand, but the Classic BT controller's ~15KB DRAM
@@ -946,6 +954,53 @@ void app_main(void) {
 
     ESP_LOGI(TAG, "Initializing Settings");
     MEASURE_INIT_RAM("Settings init", settings_init(&G_Settings));
+
+#if defined(CONFIG_HAS_NRF24) || defined(CONFIG_HAS_SUBGHZ)
+    /* Add-on radios share an SPI bus with the SD card (and, on the ESP32-C5,
+     * the display and touch controller as well). Until its own driver
+     * starts, a radio's chip select floats, and a floating select lets the
+     * module answer on MISO in the middle of other traffic. Park each select
+     * HIGH now, with the pull-up on so it stays deselected whenever the SPI
+     * driver later releases the pin.
+     *
+     * This runs after settings load because the pins depend on a saved
+     * setting, and before the display and SD card start, so nothing has
+     * used the bus yet.
+     *
+     * On the NM RF hat every module shares the same two lines (one is the
+     * PN532's I2C clock, or an output of the CC1101), and the board's own
+     * pull-ups hold them HIGH, so there nothing is driven at all. */
+    if (rf_pins_hat_active()) {
+        ESP_LOGI(TAG, "NM RF hat: radio lines IO%d/IO%d left undriven", NM_RF_HAT_PIN_A, NM_RF_HAT_PIN_B);
+    } else {
+#ifdef CONFIG_HAS_NRF24
+        const int nrf_csn = rf_pins_nrf24_csn();
+        const int nrf_ce = rf_pins_nrf24_ce();
+        if (nrf_csn >= 0) {
+            gpio_reset_pin(nrf_csn);
+            gpio_set_pull_mode(nrf_csn, GPIO_PULLUP_ONLY);
+            gpio_set_direction(nrf_csn, GPIO_MODE_OUTPUT);
+            gpio_set_level(nrf_csn, 1);
+        }
+        if (nrf_ce >= 0) {
+            gpio_reset_pin(nrf_ce);
+            gpio_set_direction(nrf_ce, GPIO_MODE_OUTPUT);
+            gpio_set_level(nrf_ce, 0);
+        }
+        ESP_LOGI(TAG, "NRF24 CSN pin %d set HIGH, CE pin %d set LOW", nrf_csn, nrf_ce);
+#endif
+#ifdef CONFIG_HAS_SUBGHZ
+        const int cc_csn = rf_pins_subghz_csn();
+        if (cc_csn >= 0) {
+            gpio_reset_pin(cc_csn);
+            gpio_set_pull_mode(cc_csn, GPIO_PULLUP_ONLY);
+            gpio_set_direction(cc_csn, GPIO_MODE_OUTPUT);
+            gpio_set_level(cc_csn, 1);
+        }
+        ESP_LOGI(TAG, "CC1101 CSN pin %d set HIGH", cc_csn);
+#endif
+    }
+#endif
 #ifdef CONFIG_HAS_BADBLE
     MEASURE_INIT_RAM("BadBLE Manager", badble_manager_init());
 #endif
@@ -1014,6 +1069,33 @@ void app_main(void) {
             comm_rx = UART_PIN_NO_CHANGE;
         }
 #endif
+        {
+            /* Where the serial console lives: the explicit pins of a
+             * custom-routed console UART, otherwise UART0's default pads. */
+            int console_tx = -1;
+            int console_rx = -1;
+#if defined(CONFIG_ESP_CONSOLE_UART_TX_GPIO) && defined(CONFIG_ESP_CONSOLE_UART_RX_GPIO)
+            console_tx = CONFIG_ESP_CONSOLE_UART_TX_GPIO;
+            console_rx = CONFIG_ESP_CONSOLE_UART_RX_GPIO;
+#elif defined(CONFIG_ESP_CONSOLE_UART_DEFAULT) && defined(CONFIG_ESP_CONSOLE_UART_NUM) && \
+    defined(U0TXD_GPIO_NUM) && defined(U0RXD_GPIO_NUM)
+            if (CONFIG_ESP_CONSOLE_UART_NUM == 0) {
+                console_tx = U0TXD_GPIO_NUM;
+                console_rx = U0RXD_GPIO_NUM;
+            }
+#endif
+            /* GhostLink must not land on the console's pads (the NM-CYD-C5
+             * radio build has the console on 11/12, GhostLink's default
+             * there): a second UART on the same pins garbles both. */
+            bool tx_overlap = comm_tx >= 0 && (comm_tx == console_tx || comm_tx == console_rx);
+            bool rx_overlap = comm_rx >= 0 && (comm_rx == console_tx || comm_rx == console_rx);
+            if (tx_overlap || rx_overlap) {
+                ESP_LOGW(TAG, "GhostLink pins TX=%d RX=%d overlap the console UART; GhostLink UART left off",
+                         (int)comm_tx, (int)comm_rx);
+                comm_tx = UART_PIN_NO_CHANGE;
+                comm_rx = UART_PIN_NO_CHANGE;
+            }
+        }
 #ifdef CONFIG_CROWPANEL_EPAPER_42
         /* GPIO7 is the factory display-power enable, not a UART input. This
          * board has no wired peer-comm header, so leave the optional manager

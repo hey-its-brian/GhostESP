@@ -549,6 +549,14 @@ static lv_timer_t *status_update_timer = NULL;
 static lv_timer_t *rainbow_timer = NULL;
 static uint16_t rainbow_hue = 0;
 
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+/* Landscape direction with the hat fitted, fixed at display init. ROT_90 maps
+ * logical (x, y) to panel (y, 319 - x), the same as ST7789 MADCTL 0xA0
+ * (MV | MY), which is rotation 3 in the TFT_eSPI numbering Bruce uses. The
+ * nm_rf_hat_flip setting selects ROT_270 if that turns out upside down. */
+static lv_disp_rot_t s_nm_rf_hat_rotation = LV_DISP_ROT_NONE;
+#endif
+
 #ifdef CONFIG_BANSHEE_LITE_C5
 static volatile bool s_auto_flip_enabled = false;
 static volatile lv_disp_rot_t s_auto_flip_rotation = LV_DISP_ROT_NONE;
@@ -2563,6 +2571,15 @@ ESP_LOGI(TAG, "T-Deck trackball ISRs registered");
    * without changing the ST7796 register orientation. */
   disp_drv.sw_rotate = 1;
 #endif
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  /* RF hat fitted: the device is used on its side. Same approach as above:
+   * the ST7789 keeps its portrait MADCTL and LVGL rotates the pixels, so the
+   * known-good panel init is untouched. Read once here; a change to the
+   * setting needs a reboot. */
+  s_nm_rf_hat_rotation = !nm_rf_hat_active() ? LV_DISP_ROT_NONE
+                         : (G_Settings.nm_rf_hat_flip ? LV_DISP_ROT_270 : LV_DISP_ROT_90);
+  if (s_nm_rf_hat_rotation != LV_DISP_ROT_NONE) disp_drv.sw_rotate = 1;
+#endif
 #ifdef CONFIG_CROWPANEL_ADVANCED_P4
   disp_drv.direct_mode = 1;
 #endif
@@ -2584,6 +2601,17 @@ ESP_LOGI(TAG, "T-Deck trackball ISRs registered");
   }
 #endif
   lv_disp_t *registered_disp = lv_disp_drv_register(&disp_drv);
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+  if (registered_disp && s_nm_rf_hat_rotation != LV_DISP_ROT_NONE) {
+    /* From here LV_HOR_RES x LV_VER_RES is 320x240, before any view exists. */
+    lv_disp_set_rotation(registered_disp, s_nm_rf_hat_rotation);
+    /* printf, not ESP_LOGI: the saved log level usually hides INFO, and this
+     * line is how the orientation is confirmed from the serial console. */
+    printf("NM RF hat: landscape UI %dx%d (%s)\n",
+           (int)lv_disp_get_hor_res(registered_disp), (int)lv_disp_get_ver_res(registered_disp),
+           s_nm_rf_hat_rotation == LV_DISP_ROT_90 ? "ROT_90" : "ROT_270");
+  }
+#endif
 #ifdef CONFIG_BANSHEE_LITE_C5
   /* The device always boots in the native portrait orientation. Auto Flip is
    * deliberately applied later, after the sensor has reported a stable pose. */
@@ -4123,6 +4151,10 @@ static void dm_lockscreen_overlay_create_cb(void *arg) {
 }
 
 void display_manager_show_lockscreen(void) {
+  /* Central gate: with the Lock Screen setting off, no trigger (wake,
+   * auto-lock, lock shortcut) may bring the lockscreen up. */
+  if (!settings_get_lockscreen_enabled(&G_Settings)) return;
+
   /* Already locked (overlay up) — don't stack a second one. */
   if (s_lockscreen_overlay_active) return;
 
@@ -5536,6 +5568,20 @@ void hardware_input_task(void *pvParameters) {
     touch_driver_read_axs15231b(&touch_driver, &touch_data);
 #else
     touch_driver_read(&touch_driver, &touch_data);
+#endif
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    /* The XPT2046 reports native portrait coordinates. Rotate them here, at
+     * the single read site, so every consumer below sees landscape points.
+     * Same mapping LVGL uses for a rotated indev. */
+    if (s_nm_rf_hat_rotation == LV_DISP_ROT_90) {
+      const lv_coord_t raw_x = touch_data.point.x;
+      touch_data.point.x = CONFIG_TFT_HEIGHT - touch_data.point.y - 1;
+      touch_data.point.y = raw_x;
+    } else if (s_nm_rf_hat_rotation == LV_DISP_ROT_270) {
+      const lv_coord_t raw_x = touch_data.point.x;
+      touch_data.point.x = touch_data.point.y;
+      touch_data.point.y = CONFIG_TFT_WIDTH - raw_x - 1;
+    }
 #endif
 
     /* Publish the raw panel state before any of the routing below. A canvas

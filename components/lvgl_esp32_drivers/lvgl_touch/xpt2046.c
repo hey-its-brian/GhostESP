@@ -221,18 +221,30 @@ static void xpt2046_corr(int16_t * x, int16_t * y)
     if((*y) > XPT2046_Y_MIN)(*y) -= XPT2046_Y_MIN;
     else(*y) = 0;
 
-    (*x) = (uint32_t)((uint32_t)(*x) * LV_HOR_RES) /
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    /* LV_HOR_RES / LV_VER_RES swap once LVGL rotates the display for the RF
+     * hat, but the panel and touch film stay portrait: scale against the
+     * native size and let the display manager rotate the point afterwards. */
+    lv_disp_t * disp = lv_disp_get_default();
+    const int32_t hor_res = (disp && disp->driver) ? disp->driver->hor_res : LV_HOR_RES;
+    const int32_t ver_res = (disp && disp->driver) ? disp->driver->ver_res : LV_VER_RES;
+#else
+    const int32_t hor_res = LV_HOR_RES;
+    const int32_t ver_res = LV_VER_RES;
+#endif
+
+    (*x) = (uint32_t)((uint32_t)(*x) * hor_res) /
            (XPT2046_X_MAX - XPT2046_X_MIN);
 
-    (*y) = (uint32_t)((uint32_t)(*y) * LV_VER_RES) /
+    (*y) = (uint32_t)((uint32_t)(*y) * ver_res) /
            (XPT2046_Y_MAX - XPT2046_Y_MIN);
 
 #if XPT2046_X_INV != 0
-    (*x) =  LV_HOR_RES - (*x);
+    (*x) =  hor_res - (*x);
 #endif
 
 #if XPT2046_Y_INV != 0
-    (*y) =  LV_VER_RES - (*y);
+    (*y) =  ver_res - (*y);
 #endif
 
 

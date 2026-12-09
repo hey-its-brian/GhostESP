@@ -1945,6 +1945,9 @@ static SettingsItem settings_items[] = {
 #ifdef CONFIG_BANSHEE_LITE_C5
     {"Auto Flip", SETTING_AUTO_FLIP, bool_options, 2, 0, SETTINGS_CAT_DISPLAY, false, NULL, SETTING_WIDGET_TOGGLE},
 #endif
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+    {"NM RF Hat", SETTING_NM_RF_HAT, bool_options, 2, 0, SETTINGS_CAT_DISPLAY, false, NULL, SETTING_WIDGET_TOGGLE},
+#endif
     {"Sun Mode", SETTING_SUN_MODE, bool_options, 2, 0, SETTINGS_CAT_DISPLAY, false, NULL, SETTING_WIDGET_TOGGLE},
     {"Privacy Mode", SETTING_PRIVACY_MODE, bool_options, 2, 0, SETTINGS_CAT_DISPLAY, false, NULL, SETTING_WIDGET_TOGGLE},
     {"Log Level", SETTING_LOG_LEVEL, log_level_options, 6, ESP_LOG_WARN, SETTINGS_CAT_LOGGING, false, NULL, SETTING_WIDGET_VALUE_CYCLE},
@@ -2595,6 +2598,12 @@ static lv_obj_t *opt_detail_scroll_target(detail_view_t *dv, lv_coord_t start_x,
 static void menu_builder_cb(lv_timer_t *t);
 static void change_setting_value(int setting_index, bool increment); // Forward Declaration
 static void apply_setting_change(int setting_index, int new_value);
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+static void nm_rf_hat_reboot_timer_cb(lv_timer_t *timer) {
+    (void)timer;
+    esp_restart();
+}
+#endif
 static void settings_refresh_row_label(int setting_index);
 static void ir_tx_pin_kb_cb(const char *text);
 static void ir_rx_pin_kb_cb(const char *text);
@@ -5397,6 +5406,11 @@ static void load_current_settings_values(void) {
             case SETTING_LOCKSCREEN_SLIDE:
                 settings_items[i].current_value = settings_get_lockscreen_slide_unlock(&G_Settings) ? 1 : 0;
                 break;
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+            case SETTING_NM_RF_HAT:
+                settings_items[i].current_value = settings_get_nm_rf_hat_enabled(&G_Settings) ? 1 : 0;
+                break;
+#endif
             case SETTING_WD_HOP_PRIMARY: {
                 uint16_t hp = settings_get_wd_hop_primary_ms(&G_Settings);
                 int idx = 2; // default 100ms
@@ -6110,6 +6124,17 @@ static void apply_setting_change(int setting_index, int new_value) {
         case SETTING_LOCKSCREEN_SLIDE:
             settings_set_lockscreen_slide_unlock(&G_Settings, new_value == 1);
             break;
+#ifdef CONFIG_NM_CYD_C5_RF_HAT
+        case SETTING_NM_RF_HAT:
+            settings_set_nm_rf_hat_enabled(&G_Settings, new_value == 1);
+            // Orientation and the radio pin map are fixed at boot, so restart
+            // once the generic persist below has written the value.
+            error_popup_create(new_value == 1
+                ? "NM RF Hat on\n\nLandscape screen, radios on\nthe hat's shared pins.\nRebooting to apply."
+                : "NM RF Hat off\n\nRebooting to apply.");
+            lv_timer_set_repeat_count(lv_timer_create(nm_rf_hat_reboot_timer_cb, 1500, NULL), 1);
+            break;
+#endif
         case SETTING_WD_HOP_PRIMARY:
             if (new_value >= 0 && new_value < wd_hop_count) {
                 settings_set_wd_hop_primary_ms(&G_Settings, wd_hop_values[new_value]);

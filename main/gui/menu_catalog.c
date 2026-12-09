@@ -10,6 +10,7 @@
 #include "managers/views/music_visualizer.h"
 #include "managers/views/terminal_screen.h"
 #include "managers/views/sd_browser_screen.h"
+#include "managers/views/radio_test_view.h"
 #include "managers/views/sentry_view.h"
 #if CONFIG_CROWPANEL_EPAPER_42
 #include "managers/views/book_reader_view.h"
@@ -150,6 +151,7 @@ static const menu_catalog_item_t builtin_items[] = {
     ITEM_CAT("ghostscript", "GhostScript", "description", description, ghostscript_browser_view, 0, MENU_PLACE_APPS, "Tools"),
 #endif
     ITEM_CAT("sd_browser", "SD Browser", "folder", folder, sd_browser_view, 0, MENU_PLACE_APPS, "Tools"),
+    ITEM_CAT("radio_test", "Radio Test", "settings_icon", settings_icon, radio_test_view, 0, MENU_PLACE_APPS, "Tools"),
 #ifdef CONFIG_WITH_SCREEN
     ITEM_CAT("ghostchi", "Ghostchi", "ghost", ghost, ghostchi_view, 0, MENU_PLACE_APPS, "Tools"),
 #endif

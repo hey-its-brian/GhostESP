@@ -93,6 +93,15 @@ menu "Ghost ESP Options"
     
     menu "Display Options"
     
+    config NM_CYD_C5_RF_HAT
+        bool "NM-CYD-C5 RF hat support"
+        default n
+        help
+            Adds the "NM RF Hat" setting for the NerdMiner RF hat on the
+            NM-CYD-C5. When the setting is on the UI runs in landscape
+            (320x240) with touch rotated to match, and the radios use the
+            hat's shared pins. Applied at boot.
+
     config WITH_SCREEN
         bool "Enable Screen Support"
         default n
@@ -1763,6 +1772,14 @@ menu "Ghost ESP Options"
         help
             Define the UART RX pin for GPS.
     
+    config GPS_UART_TX_PIN
+        int "GPS UART TX Pin (optional, -1 to disable)"
+        default -1
+        depends on HAS_GPS
+        help
+            ESP TX pin wired to the GPS module's RX input. Leave at -1 for
+            receive-only wiring (module TX to GPS UART RX Pin only).
+
     config GPS_UART_BAUD_RATE
         int "Set baud rate for gps serial"
         default 9600

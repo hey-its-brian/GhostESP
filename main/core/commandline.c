@@ -555,6 +555,7 @@ void register_commands() {
     register_command("ir", handle_ir_cmd);
 #endif
     register_command("nrf24", handle_nrf24_cmd);
+    register_command("radiotest", handle_radiotest_cmd);
     register_command("lora", handle_lora_cmd);
     register_command("meshtastic", handle_lora_cmd);
     register_command("meshcore", handle_meshcore_cmd);

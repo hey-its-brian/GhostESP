@@ -7,6 +7,9 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "soc/soc_caps.h"
+#include "managers/rf_pins.h"
+#include <stdatomic.h>
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -52,7 +55,29 @@ static volatile bool s_paused = false;
 static volatile bool s_stream_to_peer = false;
 
 static spi_device_handle_t s_spi_dev = NULL;
+/* Only a default: the start path resolves the host from Kconfig before use.
+ * SoCs with one general-purpose SPI host (ESP32-C5, C3, C6) have no SPI3. */
+#if SOC_SPI_PERIPH_NUM > 2
 static spi_host_device_t s_spi_host = SPI3_HOST;
+#else
+static spi_host_device_t s_spi_host = SPI2_HOST;
+#endif
+/* Pins in use, read from rf_pins at every hardware start (the NM RF hat
+ * setting can move them between starts) and kept until the matching stop so
+ * the release path frees the lines that were actually claimed. */
+static int s_pin_csn = -1;
+static int s_pin_ce = -1;
+static bool s_pins_shared = false;
+/* Holder of the NM RF hat's two shared lines, defined in main.c (0 = free).
+ * In hat mode a radio claims it before touching the pins, so two drivers
+ * cannot fight over the same lines. */
+extern atomic_int g_rf_shared_owner;
+#define RF_SHARED_OWNER_NRF24 1
+#define RF_SHARED_OWNER_SUBGHZ 2
+static bool s_owns_shared_lines = false;
+/* True once the SETUP_AW readback has identified an nRF24 on the bus. */
+static bool s_nrf_detected = false;
+
 static bool s_spi_bus_initialized_by_us = false;
 
 static uint8_t s_levels[NRF24_CHANNEL_COUNT];
@@ -72,8 +97,8 @@ static bool nrf24_validate_pin_config(void) {
     const int mosi = CONFIG_NRF24_SPI_MOSI_PIN;
     const int miso = CONFIG_NRF24_SPI_MISO_PIN;
     const int sck = CONFIG_NRF24_SPI_SCK_PIN;
-    const int csn = CONFIG_NRF24_CSN_PIN;
-    const int ce = CONFIG_NRF24_CE_PIN;
+    const int csn = rf_pins_nrf24_csn();
+    const int ce = rf_pins_nrf24_ce();
 
     if (!GPIO_IS_VALID_OUTPUT_GPIO(mosi)) {
         nrf24_set_last_error("invalid MOSI pin");
@@ -113,7 +138,10 @@ static bool nrf24_validate_pin_config(void) {
 }
 
 static inline spi_host_device_t nrf24_spi_host_from_config(void) {
-#if defined(SPI3_HOST)
+    /* SPI3_HOST is an enum member, not a macro, so `#if defined(SPI3_HOST)`
+     * was always false and the configured host was ignored in favour of
+     * SPI2. Ask the SoC how many general-purpose SPI hosts it has. */
+#if SOC_SPI_PERIPH_NUM > 2
     if (CONFIG_NRF24_SPI_HOST == 2) {
         return SPI2_HOST;
     }
@@ -131,9 +159,28 @@ static esp_err_t nrf24_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len) 
     spi_transaction_t t;
     memset(&t, 0, sizeof(t));
     t.length = (uint32_t)(len * 8);
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    return spi_device_polling_transmit(s_spi_dev, &t);
+
+    /* A bus this radio joins (the display's or the SD card's) is DMA-backed,
+     * and there the SPI driver heap-allocates a bounce buffer for every
+     * transfer whose buffer is not word-aligned. Callers pass byte arrays,
+     * so copy short transfers through aligned stack words instead. That
+     * keeps the transfer off the heap when the calling task's stack is in
+     * internal RAM; a stack in PSRAM is still bounced by the driver. */
+    uint32_t tx_al[10];
+    uint32_t rx_al[10];
+    if (len > sizeof(tx_al)) {
+        t.tx_buffer = tx;
+        t.rx_buffer = rx;
+        return spi_device_polling_transmit(s_spi_dev, &t);
+    }
+    memcpy(tx_al, tx, len);
+    t.tx_buffer = tx_al;
+    t.rx_buffer = rx ? rx_al : NULL;
+    esp_err_t err = spi_device_polling_transmit(s_spi_dev, &t);
+    if (err == ESP_OK && rx) {
+        memcpy(rx, rx_al, len);
+    }
+    return err;
 }
 
 static esp_err_t nrf24_write_reg(uint8_t reg, uint8_t value) {
@@ -174,14 +221,38 @@ static esp_err_t nrf24_cmd(uint8_t cmd) {
 }
 
 static esp_err_t nrf24_set_channel(uint8_t channel) {
-    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    gpio_set_level((gpio_num_t)s_pin_ce, 0);
     esp_err_t err = nrf24_write_reg(NRF_REG_RF_CH, (uint8_t)(channel & 0x7F));
-    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 1);
+    gpio_set_level((gpio_num_t)s_pin_ce, 1);
     return err;
 }
 
 static esp_err_t nrf24_hw_start(void) {
     s_spi_host = nrf24_spi_host_from_config();
+    s_pin_csn = rf_pins_nrf24_csn();
+    s_pin_ce = rf_pins_nrf24_ce();
+    s_pins_shared = rf_pins_hat_active();
+    s_nrf_detected = false;
+    if (s_pin_csn < 0 || s_pin_ce < 0) {
+        ESP_LOGE(TAG, "NRF24 pins not configured");
+        s_pin_csn = -1;
+        s_pin_ce = -1;
+        s_pins_shared = false;
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_pins_shared) {
+        int holder = 0;
+        if (!atomic_compare_exchange_strong(&g_rf_shared_owner, &holder, RF_SHARED_OWNER_NRF24)) {
+            ESP_LOGE(TAG, "NM RF hat lines are in use by %s; stop it before starting the NRF24",
+                     holder == RF_SHARED_OWNER_SUBGHZ ? "the CC1101" : "another NRF24 session");
+            /* Not ours: forget the pins so a later stop leaves them alone. */
+            s_pin_csn = -1;
+            s_pin_ce = -1;
+            s_pins_shared = false;
+            return ESP_ERR_NOT_ALLOWED;
+        }
+        s_owns_shared_lines = true;
+    }
 
     ESP_LOGI(TAG,
              "NRF24 init SPI%d MOSI=%d MISO=%d SCK=%d CSN=%d CE=%d",
@@ -189,11 +260,11 @@ static esp_err_t nrf24_hw_start(void) {
              CONFIG_NRF24_SPI_MOSI_PIN,
              CONFIG_NRF24_SPI_MISO_PIN,
              CONFIG_NRF24_SPI_SCK_PIN,
-             CONFIG_NRF24_CSN_PIN,
-             CONFIG_NRF24_CE_PIN);
+             s_pin_csn,
+             s_pin_ce);
 
     gpio_config_t io_cfg = {
-        .pin_bit_mask = (1ULL << CONFIG_NRF24_CE_PIN),
+        .pin_bit_mask = (1ULL << s_pin_ce),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -202,9 +273,10 @@ static esp_err_t nrf24_hw_start(void) {
     esp_err_t err = gpio_config(&io_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "CE gpio_config failed: %s", esp_err_to_name(err));
+        nrf24_hw_stop();
         return err;
     }
-    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    gpio_set_level((gpio_num_t)s_pin_ce, 0);
 
     spi_bus_config_t bus_cfg = {
         .mosi_io_num = CONFIG_NRF24_SPI_MOSI_PIN,
@@ -225,13 +297,14 @@ static esp_err_t nrf24_hw_start(void) {
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_initialize failed: %s", esp_err_to_name(err));
+        nrf24_hw_stop();
         return err;
     }
 
     spi_device_interface_config_t dev_cfg = {
         .clock_speed_hz = CONFIG_NRF24_SPI_CLOCK_HZ,
         .mode = 0,
-        .spics_io_num = CONFIG_NRF24_CSN_PIN,
+        .spics_io_num = s_pin_csn,
         .queue_size = 1,
     };
 
@@ -243,6 +316,7 @@ static esp_err_t nrf24_hw_start(void) {
             s_spi_bus_initialized_by_us = false;
         }
         s_spi_dev = NULL;
+        nrf24_hw_stop();
         return err;
     }
 
@@ -261,6 +335,18 @@ static esp_err_t nrf24_hw_start(void) {
     if (err == ESP_OK) err = nrf24_cmd(NRF_CMD_FLUSH_TX);
     if (err == ESP_OK) err = nrf24_write_reg(NRF_REG_CONFIG, 0x03);
     if (err == ESP_OK) err = nrf24_set_channel(0);
+    /* SPI writes succeed even when nothing answers, so read a register
+     * back. A missing module, or on the NM RF hat (where the radios share
+     * chip select) a different module switched in, does not return it. */
+    if (err == ESP_OK) {
+        uint8_t aw = 0;
+        err = nrf24_read_reg(NRF_REG_SETUP_AW, &aw);
+        if (err == ESP_OK && aw != 0x03) {
+            ESP_LOGE(TAG, "NRF24 not detected (SETUP_AW read 0x%02X, expected 0x03)", aw);
+            err = ESP_ERR_NOT_FOUND;
+        }
+        s_nrf_detected = (err == ESP_OK);
+    }
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "NRF24 init sequence failed: %s", esp_err_to_name(err));
@@ -269,17 +355,52 @@ static esp_err_t nrf24_hw_start(void) {
     }
 
     ets_delay_us(2000);
-    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 1);
+    gpio_set_level((gpio_num_t)s_pin_ce, 1);
     return ESP_OK;
 }
 
+/* Called once the SPI device is gone. With one GPIO pair per radio, chip
+ * select goes back to a plain output held HIGH so the radio stays deselected
+ * while other devices keep using the bus. On the NM RF hat the same two lines
+ * also serve the other modules (the PN532 uses them as I2C), so there both
+ * are handed back undriven. */
+static void nrf24_release_pins(void) {
+    if (s_pins_shared) {
+        if (s_pin_csn >= 0) gpio_reset_pin((gpio_num_t)s_pin_csn);
+        if (s_pin_ce >= 0) gpio_reset_pin((gpio_num_t)s_pin_ce);
+    } else if (s_pin_csn >= 0) {
+        gpio_set_level((gpio_num_t)s_pin_csn, 1);
+        gpio_set_direction((gpio_num_t)s_pin_csn, GPIO_MODE_OUTPUT);
+    }
+    if (s_owns_shared_lines) {
+        atomic_store(&g_rf_shared_owner, 0);
+        s_owns_shared_lines = false;
+    }
+    /* Forget the pins: a repeated stop must not touch lines that another
+     * driver may own by then. */
+    s_pin_csn = -1;
+    s_pin_ce = -1;
+    s_pins_shared = false;
+    s_nrf_detected = false;
+}
+
 static void nrf24_hw_stop(void) {
-    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    if (s_pin_ce >= 0) {
+        gpio_set_level((gpio_num_t)s_pin_ce, 0);
+    }
 
     if (s_spi_dev) {
+        if (s_pins_shared && s_nrf_detected) {
+            /* The hat's pull-up takes CE HIGH once it is released, so
+             * power the radio down or it would sit in receive mode. Only
+             * for a module known to be an nRF24: another one may be
+             * switched in on these lines. */
+            (void)nrf24_write_reg(NRF_REG_CONFIG, 0x00);
+        }
         spi_bus_remove_device(s_spi_dev);
         s_spi_dev = NULL;
     }
+    nrf24_release_pins();
 
     if (s_spi_bus_initialized_by_us) {
         spi_bus_free(s_spi_host);
@@ -313,8 +434,10 @@ static void nrf24_scan_task(void *arg) {
     memset(s_levels, 0, sizeof(s_levels));
     s_next_channel = 0;
 
-    if (nrf24_hw_start() != ESP_OK) {
-        nrf24_set_last_error("hw init failed");
+    esp_err_t hw_err = nrf24_hw_start();
+    if (hw_err != ESP_OK) {
+        nrf24_set_last_error(hw_err == ESP_ERR_NOT_FOUND ? "nrf24 not detected"
+                             : hw_err == ESP_ERR_NOT_ALLOWED ? "rf hat lines busy" : "hw init failed");
         if (s_stream_to_peer && esp_comm_manager_is_connected()) {
             esp_comm_manager_send_command("nrf24", "state error");
         }
