@@ -129,9 +129,13 @@ void pn532_release_io(pn532_io_handle_t io_handle)
         driver_config->dev_handle = NULL;
     }
     if (driver_config->owns_i2c_bus && driver_config->bus_handle) {
-        esp_err_t r = i2c_del_master_bus(driver_config->bus_handle);
+        /* The bus came from the i2c_shared registry, so it has to go back
+         * through it. Deleting it directly leaves the registry holding a
+         * freed handle, and the next open on this port (NFC app reopened,
+         * radio test run twice) crashes in i2c_master_bus_add_device. */
+        esp_err_t r = i2c_shared_release_bus(driver_config->i2c_port_number);
         if (r != ESP_OK) {
-            ESP_LOGW(TAG, "i2c_del_master_bus failed: 0x%x", (int)r);
+            ESP_LOGW(TAG, "i2c_shared_release_bus failed: 0x%x", (int)r);
         }
         driver_config->bus_handle = NULL;
         driver_config->owns_i2c_bus = false;
